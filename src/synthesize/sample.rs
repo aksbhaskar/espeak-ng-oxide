@@ -27,6 +27,15 @@ pub const CONSONANT_AMP: i32 = 26;
 /// Default general amplitude (GetAmplitude with EMBED_A=100).
 pub const GENERAL_AMPLITUDE: i32 = 55;
 
+pub(crate) fn wav_record(phondata: &[u8], offset: usize) -> Option<&[u8]> {
+    let ([lo, hi, scale, _], data) = phondata.get(offset..)?.split_first_chunk()?;
+    let len = usize::from(u16::from_le_bytes([*lo, *hi]));
+    if len < if *scale == 0 { 8 } else { 4 } {
+        return None;
+    }
+    data.get(..len)
+}
+
 /// Parse and decode a WAV noise sample from phondata.
 ///
 /// Returns the decoded PCM samples as `Vec<i16>`, or `None` if the address

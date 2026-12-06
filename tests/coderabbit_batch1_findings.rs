@@ -182,8 +182,12 @@ fn phoneme_dir(tag: &str, tables: &[PhonemeTabList]) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("espeak_cr1_{tag}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("phontab"), compile_phontab(tables).unwrap()).unwrap();
-    std::fs::write(dir.join("phonindex"), []).unwrap();
-    std::fs::write(dir.join("intonations"), []).unwrap();
+    std::fs::write(
+        dir.join("phonindex"),
+        espeak_ng::phoneme::VERSION_PHDATA.to_le_bytes(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("intonations"), [0; 68]).unwrap();
     dir
 }
 

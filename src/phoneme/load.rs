@@ -11,13 +11,18 @@
 //   phondata     — synthesis waveform/formant data (kept as raw bytes)
 //   intonations  — array of TUNE structs (kept as raw bytes)
 
-use std::path::Path;
+use std::{io, path::Path};
 
 use super::{
     table::{PhonemeTab, PhonemeTabList},
     N_PHONEME_TAB, N_PHONEME_TAB_NAME, VERSION_PHDATA,
 };
 use crate::error::{Error, Result};
+use crate::synthesize::{
+    bytecode::{num_instn_words, I_AMPENV, I_CALLPH, I_PITCHENV},
+    phondata::SpectSeq,
+    sample::wav_record,
+};
 
 const PHONEME_TAB_ENTRY_SIZE: usize = 16;
 
@@ -63,42 +68,63 @@ impl PhonemeData {
 
     /// Load all phoneme data from the given data directory.
     ///
-    /// Mirrors `LoadPhData()` from `synthdata.c`.
+    /// Mirrors `LoadPhData()` from `synthdata.c`. A missing `phondata`
+    /// is allowed for phonemization; a present file must be valid.
     pub fn load(data_dir: &Path) -> Result<Self> {
         let phoneme_tab_data = read_file(data_dir, "phontab")?;
         let phonindex = read_file(data_dir, "phonindex")?;
         let intonations = read_file(data_dir, "intonations")?;
+        if intonations.is_empty() || !intonations.len().is_multiple_of(68) {
+            return Err(Error::InvalidData(
+                "intonations: incomplete tune data".into(),
+            ));
+        }
 
         // phondata is the waveform/formant data for espeak's own synthesizer.
         // Phonemization (text -> IPA) never touches it, so the file is
         // optional: when it's missing we load everything the phonemizer needs
         // and leave phondata empty. Synthesis callers must supply it.
-        let phondata = read_file(data_dir, "phondata").unwrap_or_default();
-        let sample_rate = if phondata.is_empty() {
-            DEFAULT_SAMPLE_RATE
-        } else {
-            // A present but truncated header is still a genuine error.
-            if phondata.len() < 8 {
-                return Err(Error::InvalidData("phondata too short".into()));
+        let phondata = match read_file(data_dir, "phondata") {
+            Ok(data) => {
+                let header = check_version(&data, "phondata")?;
+                let rate = header
+                    .first_chunk()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .ok_or_else(|| Error::InvalidData("phondata: incomplete sample rate".into()))?;
+                if rate != DEFAULT_SAMPLE_RATE {
+                    return Err(Error::InvalidData(format!(
+                        "phondata: unsupported sample rate {rate}"
+                    )));
+                }
+                if data.len() <= 8 || !data.len().is_multiple_of(4) {
+                    return Err(Error::InvalidData(
+                        "phondata: incomplete acoustic data".into(),
+                    ));
+                }
+                data
             }
-            let version = u32::from_le_bytes(phondata[0..4].try_into().unwrap());
-            if version != VERSION_PHDATA {
-                return Err(Error::VersionMismatch {
-                    got: version,
-                    expected: VERSION_PHDATA,
-                });
+            Err(Error::Io(e))
+                if e.kind() == io::ErrorKind::NotFound
+                    && matches!(data_dir.join("phondata").symlink_metadata(),
+                            Err(err) if err.kind() == io::ErrorKind::NotFound) =>
+            {
+                Vec::new()
             }
-            u32::from_le_bytes(phondata[4..8].try_into().unwrap())
+            Err(e) => return Err(e),
         };
 
-        // Parse phontab
         let tables = parse_phontab(&phoneme_tab_data)?;
+        if tables.is_empty() {
+            return Err(Error::InvalidData("phontab: no phoneme tables".into()));
+        }
+        validate_phonindex(&phonindex, &phondata, &tables)?;
 
         let active = Box::new([None; N_PHONEME_TAB]);
 
         Ok(Self {
             tables,
-            sample_rate,
+            sample_rate: DEFAULT_SAMPLE_RATE,
             phondata,
             phonindex,
             intonations,
@@ -601,7 +627,93 @@ pub fn parse_phontab(data: &[u8]) -> Result<Vec<PhonemeTabList>> {
 
 fn read_file(dir: &Path, name: &str) -> Result<Vec<u8>> {
     let path = dir.join(name);
-    std::fs::read(&path).map_err(Error::Io)
+    std::fs::read(&path)
+        .map_err(|e| Error::Io(io::Error::new(e.kind(), format!("{}: {e}", path.display()))))
+}
+
+fn check_version<'a>(data: &'a [u8], name: &str) -> Result<&'a [u8]> {
+    let (version, rest) = data
+        .split_first_chunk()
+        .ok_or_else(|| Error::InvalidData(format!("{name}: incomplete version header")))?;
+    let got = u32::from_le_bytes(*version);
+    if got != VERSION_PHDATA {
+        let mismatch = Error::VersionMismatch {
+            got,
+            expected: VERSION_PHDATA,
+        };
+        return Err(Error::InvalidData(format!("{name}: {mismatch}")));
+    }
+    Ok(rest)
+}
+
+fn validate_phonindex(index: &[u8], phondata: &[u8], tables: &[PhonemeTabList]) -> Result<()> {
+    let mut remaining = check_version(index, "phonindex")?;
+    let mut starts = vec![false; index.len() / 2];
+    while !remaining.is_empty() {
+        let pc = (index.len() - remaining.len()) / 2;
+        let bad_instruction =
+            || Error::InvalidData(format!("phonindex: incomplete instruction at word {pc}"));
+        let (word, operands) = remaining.split_first_chunk().ok_or_else(bad_instruction)?;
+        let instn = u16::from_le_bytes(*word);
+        let group = instn >> 12;
+        let switch = group == 6 && matches!((instn >> 9) & 7, 5 | 6);
+        let words = if switch { 1 } else { num_instn_words(instn) };
+        let next = remaining.get(words * 2..).ok_or_else(bad_instruction)?;
+        if switch && operands.len() < 24 {
+            return Err(bad_instruction());
+        }
+        if let Some(start) = starts.get_mut(pc) {
+            *start = true;
+        }
+
+        let opcode = instn & 0xff00;
+        if group >= 0xb || matches!(opcode, I_CALLPH | I_PITCHENV | I_AMPENV) {
+            let low = operands
+                .first_chunk()
+                .copied()
+                .map(u16::from_le_bytes)
+                .ok_or_else(bad_instruction)?;
+            let operand = (usize::from(instn & 0x000f) << 16) | usize::from(low);
+            if opcode == I_CALLPH && operand == pc {
+                return Err(Error::InvalidData(format!(
+                    "phonindex: recursive CALLPH at word {pc}"
+                )));
+            }
+            if opcode == I_CALLPH && operand != 0 && starts.get(operand) != Some(&true) {
+                return Err(Error::InvalidData(format!(
+                    "phonindex: invalid CALLPH target {operand} at word {pc}"
+                )));
+            }
+            if !phondata.is_empty() && operand != 0 && opcode != I_CALLPH {
+                let offset = if group >= 0xb { operand * 4 } else { operand };
+                let spectral = || SpectSeq::frame_data(phondata, offset).is_some();
+                let wave = || wav_record(phondata, offset).is_some();
+                let valid = offset >= 8
+                    && match group {
+                        0xc => wave(),
+                        0xf => wave() || spectral(),
+                        0xb | 0xd | 0xe => spectral(),
+                        _ => phondata.get(offset..offset + 128).is_some(),
+                    };
+                if !valid {
+                    return Err(Error::InvalidData(format!(
+                        "phondata: invalid acoustic record at offset {offset}"
+                    )));
+                }
+            }
+        }
+        remaining = next;
+    }
+
+    for ph in tables.iter().flat_map(|table| &table.phonemes) {
+        if ph.program != 0 && starts.get(usize::from(ph.program)) != Some(&true) {
+            return Err(Error::InvalidData(format!(
+                "phonindex: invalid phoneme program {}",
+                ph.program
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

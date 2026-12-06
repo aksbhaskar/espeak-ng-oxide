@@ -214,40 +214,34 @@ pub struct SpectSeq {
 }
 
 impl SpectSeq {
+    pub(crate) fn frame_data(phondata: &[u8], offset: usize) -> Option<(&[u8], bool)> {
+        let ([_, _, n_frames, _], frames) = phondata.get(offset..)?.split_first_chunk()?;
+        let n_frames = usize::from(*n_frames);
+        if n_frames == 0 || n_frames > N_SEQ_FRAMES {
+            return None;
+        }
+        let is_klatt = u16::from_le_bytes(*frames.first_chunk()?) & FRFLAG_KLATT != 0;
+        let frame_size = if is_klatt {
+            FRAME_T_SIZE
+        } else {
+            FRAME_T2_SIZE
+        };
+        Some((frames.get(..n_frames * frame_size)?, is_klatt))
+    }
+
     /// Parse a `SPECT_SEQ` or `SPECT_SEQK` from `phondata` at a given offset.
     ///
     /// Returns `None` if the data is truncated or the frame count is 0.
     pub fn parse(phondata: &[u8], offset: usize) -> Option<Self> {
-        // Header: length_total(i16) + n_frames(u8) + sqflags(u8) = 4 bytes
-        if offset.checked_add(4)? > phondata.len() {
-            return None;
-        }
-        let data = &phondata[offset..];
-        let n_frames = data[2] as usize;
-        if n_frames == 0 || n_frames > N_SEQ_FRAMES {
-            return None;
-        }
-
-        // Determine Klatt vs non-Klatt from first frame's frflags
-        if data.len() < 4 + 2 {
-            return None;
-        } // need at least frflags of frame 0
-        let first_frflags = u16::from_le_bytes([data[4], data[5]]);
-        let is_klatt = (first_frflags & FRFLAG_KLATT) != 0;
+        let (data, is_klatt) = Self::frame_data(phondata, offset)?;
         let frame_size = if is_klatt {
             FRAME_T_SIZE
         } else {
             FRAME_T2_SIZE
         };
 
-        if data.len() < 4 + n_frames * frame_size {
-            return None;
-        }
-
-        let mut frames = Vec::with_capacity(n_frames);
-        for i in 0..n_frames {
-            let base = 4 + i * frame_size;
-            let frame_data = &data[base..base + frame_size];
+        let mut frames = Vec::with_capacity(data.len() / frame_size);
+        for frame_data in data.chunks_exact(frame_size) {
             let frame = if is_klatt {
                 SpectFrame::from_bytes_t(frame_data)?
             } else {

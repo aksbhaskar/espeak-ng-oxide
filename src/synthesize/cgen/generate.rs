@@ -464,6 +464,9 @@ impl<'a> Generator<'a> {
             });
             return length;
         }
+        if len4 == 0 {
+            length = length.min(wav_length);
+        }
         let x;
         if length > wav_length {
             x = len4 * 3;

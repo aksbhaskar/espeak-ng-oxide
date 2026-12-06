@@ -243,13 +243,17 @@ pub fn select_vowel_start(program: u16, phonindex: &[u8], next_start_type: u8) -
 }
 
 pub fn scan_phoneme(program: u16, phonindex: &[u8]) -> PhonemeExtract {
+    scan_phoneme_with_depth(usize::from(program), phonindex, 10)
+}
+
+fn scan_phoneme_with_depth(program: usize, phonindex: &[u8], depth: usize) -> PhonemeExtract {
     let mut result = PhonemeExtract::default();
 
     if program == 0 {
         return result;
     }
 
-    let mut pc = program as usize; // word index (each word = 2 bytes)
+    let mut pc = program; // word index (each word = 2 bytes)
     let max_words = phonindex.len() / 2;
 
     // Safety limit: most phoneme programs are < 64 instructions.
@@ -348,8 +352,8 @@ pub fn scan_phoneme(program: u16, phonindex: &[u8]) -> PhonemeExtract {
                         u16::from_le_bytes([phonindex[(pc + 1) * 2], phonindex[(pc + 1) * 2 + 1]]);
                     let called_prog = ((((instn & 0xf) as u32) << 16) | next as u32) as usize;
                     // Recursively scan the called program and merge results.
-                    if called_prog > 0 && called_prog < max_words {
-                        let sub = scan_phoneme(called_prog as u16, phonindex);
+                    if depth > 0 && called_prog > 0 && called_prog < max_words {
+                        let sub = scan_phoneme_with_depth(called_prog, phonindex, depth - 1);
                         if result.fmt_addr.is_none() {
                             result.fmt_addr = sub.fmt_addr;
                             result.fmt_param = sub.fmt_param;

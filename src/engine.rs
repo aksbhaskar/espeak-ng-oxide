@@ -1653,11 +1653,8 @@ impl EspeakNg {
     }
 
     fn load_phdata(&self) -> Result<PhonemeData> {
-        PhonemeData::load(&self.data_dir).map_err(|_| {
-            Error::VoiceNotFound(format!(
-                "phoneme data not found in {}",
-                self.data_dir.display()
-            ))
+        PhonemeData::load(&self.data_dir).map_err(|e| {
+            Error::VoiceNotFound(format!("phoneme data in {}: {e}", self.data_dir.display()))
         })
     }
 
